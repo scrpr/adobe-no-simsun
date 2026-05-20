@@ -10,7 +10,11 @@
 
 ## 这是什么
 
-部分 Windows 版 Adobe 系列软件会在语言为中文时强制使用 **宋体（SimSun）**，并且没有任何修改途径。本项目提供两个等价的脚本，能将其安全替换为任意已安装的字体，改善UI文字的显示效果。
+部分 Windows 版 Adobe 系列软件会在语言为中文时强制使用宋体，在高分屏下显示效果非常差。中文环境下字体的选择是被硬编码的，常规途径无法更改，非常的野蛮，非常的谔谔。本项目提供两个等价的脚本，能将其替换为任意已安装的字体，改善UI文字的显示效果。
+
+## 效果预览
+
+![alt text](assets/preview.jpg)
 
 ## 支持应用
 
@@ -29,8 +33,25 @@
 - **安全备份**：写入前自动在原文件旁创建带时间戳的备份，随时一键还原。
 - **批量操作**：支持「一键 patch 所有检测到的应用」与「一键还原所有备份」。
 
-## 快速开始（推荐）
+## 快速开始
 
+开始菜单中搜索PowerShell，选择以管理员身份运行，然后复制并粘贴如下命令。
+
+```powershell
+irm https://raw.githubusercontent.com/scrpr/adobe-no-simsun/main/adobe_no_simsun.ps1 | iex
+```
+
+回车后根据向导提示操作。
+
+> [!WARNING]
+> `irm | iex` 会直接执行远程服务器返回的任意代码，等同于把电脑控制权交给该 URL 的持有者。
+>
+> - **永远不要**对来源不明的脚本使用这种方式。
+> - 执行前请务必确认网址来源完全可信。
+
+## 下载后运行
+
+> [!NOTE]
 > 修改 `Program Files` 下的文件需要管理员权限。运行脚本前请**先关闭对应的 Adobe 应用**。
 
 1. 下载 [`adobe_no_simsun.ps1`](./adobe_no_simsun.ps1)。
@@ -38,16 +59,13 @@
 3. 进入脚本所在目录后执行：
 
    ```powershell
-   .\adobe_no_simsun.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\adobe_no_simsun.ps1
    ```
 
 4. 按向导提示选择操作、应用、字体即可。
 
-向导会自动列出已检测到的 Adobe 应用，无需手动输入路径。所有操作完成后会回到主菜单，方便继续处理其它应用。
 
-## PowerShell 非交互用法
-
-适合脚本化或熟练用户。
+## PowerShell 命令行用法
 
 ```powershell
 # 列出所有检测到的安装
@@ -78,8 +96,6 @@
 
 ## Python 版用法
 
-适合在 Windows 之外的环境（如 WSL）只做分析，或集成到自己的工具链。
-
 环境要求：**Python 3.8+**，无第三方依赖。
 
 ```powershell
@@ -109,23 +125,9 @@ python .\adobe_no_simsun.py --list
 
 完整参数请运行 `python .\adobe_no_simsun.py --help`。
 
-## 字体选择建议
-
-可填任意系统已安装的字体 **英文 family name**（不要使用中文显示名）。常用选择：
-
-| 字体 | family name |
-| --- | --- |
-| 微软雅黑 UI（Windows 内置） | `Microsoft YaHei UI` |
-| 微软雅黑 | `Microsoft YaHei` |
-| 思源黑体 / Noto Sans CJK SC | `Noto Sans CJK SC` |
-| 苹方 SC（需自行安装） | `PingFang SC` |
-| 鸿蒙黑体（需自行安装） | `HarmonyOS Sans SC` |
-
-字体未安装时，系统会回退到默认字体，因此不会造成界面损坏，但效果不符合预期。
-
 ## 注意事项
 
-- 请在运行脚本前 **关闭目标 Adobe 应用**。
-- 修改 `Program Files` 下的文件需要 **管理员权限**。
-- 脚本仅修改上文表格列出的 DLL；**不要**手动修改 `Dictionaries\zh_CN` 或 `zh_CN\Illustrator.zbin` 等带签名的资源目录，否则可能导致应用启动报授权错误。
+- 请在运行脚本前关闭目标 Adobe 应用。
+- 修改 `Program Files` 下的文件需要管理员权限，务必在管理员权限终端下运行脚本。
 - Adobe 更新应用后，被 patch 的 DLL 通常会被覆盖，重新跑一次脚本即可。
+- 字体可填任意系统已安装的字体的英文 family name（不要使用中文显示名）。注意不要太长，不然填充区域会不够。
