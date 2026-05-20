@@ -38,7 +38,7 @@
 开始菜单中搜索PowerShell，选择以管理员身份运行，然后复制并粘贴如下命令。
 
 ```powershell
-irm https://raw.githubusercontent.com/scrpr/adobe-no-simsun/main/adobe_no_simsun.ps1 | iex
+irm https://raw.githubusercontent.com/scrpr/adobe-no-simsun/main/adobe_no_simsun_NoBOM.ps1 | iex
 ```
 
 回车后根据向导提示操作。
