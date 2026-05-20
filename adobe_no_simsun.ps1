@@ -351,7 +351,7 @@ function Get-Text {
 
 function Write-AppTitle {
     Write-Host ''
-    Write-Host 'adobe-no-simsun' -ForegroundColor Cyan
+    Write-Host 'Adobe No Simsun' -ForegroundColor Cyan
     Write-Host (Get-Text 'AppSubtitle') -ForegroundColor DarkCyan
     Write-Host ''
 }
