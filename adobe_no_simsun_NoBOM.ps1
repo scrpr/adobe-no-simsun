@@ -22,6 +22,7 @@ $ErrorActionPreference = 'Stop'
 $Script:UiLanguage = $Language
 $Script:DefaultFont = 'Microsoft YaHei UI'
 $Script:TargetDllName = 'UIFramework.dll'
+$Script:PremiereExeName = 'Adobe Premiere Pro.exe'
 $Script:AfterEffectsDvauiName = 'dvaui.dll'
 $Script:IllustratorExeName = 'Illustrator.exe'
 $Script:IllustratorDvaaiName = 'dvaai.dll'
@@ -45,7 +46,7 @@ $Script:SupportedProducts = @(
         ExeName = 'Adobe Premiere Pro.exe'
         ProcessName = 'Adobe Premiere Pro'
         TargetName = $Script:TargetDllName
-        TargetRelPaths = @($Script:TargetDllName)
+        TargetRelPaths = @($Script:TargetDllName, $Script:PremiereExeName)
         TargetKind = 'PE'
     },
     [pscustomobject]@{
@@ -1147,6 +1148,271 @@ function Set-PESectionVirtualSize {
     Update-PEImageSize $Pe
 }
 
+function Initialize-PEByteSearch {
+    if (-not ('AdobeNoSimSun.ByteSearch' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+namespace AdobeNoSimSun {
+    public static class ByteSearch {
+        public static int[] Find(byte[] data, byte[] pattern) {
+            var hits = new List<int>();
+            for (int i = 0; i <= data.Length - pattern.Length; i++) {
+                if (data[i] != pattern[0]) continue;
+                int j = 1;
+                for (; j < pattern.Length && data[i+j] == pattern[j]; j++) {}
+                if (j == pattern.Length) hits.Add(i);
+            }
+            return hits.ToArray();
+        }
+        public static int[] References(byte[] data, int begin, int end, long baseVa, long[] starts, long[] ends) {
+            var hits = new List<int>();
+            for (int i = begin; i <= end-7; i++) {
+                if (data[i] != 0x48 || data[i+1] != 0x8d || data[i+2] != 0x15) continue;
+                long target = baseVa + i-begin + 7 + BitConverter.ToInt32(data, i+3);
+                for (int j = 0; j < starts.Length; j++) {
+                    if (target >= starts[j] && target <= ends[j]) { hits.Add(i); break; }
+                }
+            }
+            return hits.ToArray();
+        }
+    }
+}
+'@
+    }
+}
+
+function Find-MergedPremiereThemeCandidate {
+    param($Pe)
+    # Compiled scans keep merged EXEs fast. No Japanese/Korean table dependency.
+    Initialize-PEByteSearch
+    function AssignmentTargets($Image, [int]$Offset, [byte]$Opcode) {
+        for ($i = $Offset; $i -lt [Math]::Min($Offset+64,$Image.Bytes.Length-4); $i++) {
+            if ($Image.Bytes[$i] -ne $Opcode) { continue }
+            $va = Resolve-Relative32TargetVa $Image $i 1
+            $section = Get-PESectionForVa $Image $va
+            if ($null -ne $section -and (Test-PESectionExecutable $section)) { $va }
+        }
+    }
+    $object = New-Object byte[] 32
+    [Array]::Copy([Text.Encoding]::ASCII.GetBytes('SimSun'), $object, 6)
+    $object[16] = 6; $object[24] = 15
+    $originals = @([AdobeNoSimSun.ByteSearch]::Find($Pe.Bytes,$object) | ForEach-Object { Convert-PEImageOffsetToVa $Pe $_ })
+    $starts = New-Object 'System.Collections.Generic.List[long]'
+    $ends = New-Object 'System.Collections.Generic.List[long]'
+    foreach ($va in $originals) { if ($null -eq $va) { continue }; $starts.Add($va); $ends.Add($va) }
+    foreach ($off in [AdobeNoSimSun.ByteSearch]::Find($Pe.Bytes,$Script:PatchMarker)) {
+        $va = Convert-PEImageOffsetToVa $Pe $off
+        if ($null -ne $va) { $starts.Add($va-241); $ends.Add($va-2) }
+    }
+    $refs = @()
+    foreach ($section in (Get-ExecutablePESections $Pe)) {
+        $baseVa = [long]$Pe.ImageBase + $section.VirtualAddress
+        $refs += [AdobeNoSimSun.ByteSearch]::References($Pe.Bytes,$section.RawPtr,($section.RawPtr+$section.RawSize),$baseVa,$starts.ToArray(),$ends.ToArray())
+    }
+    $asciiHead = [byte[]](0x45,0x33,0xc0,0x48,0x8b,0xc2)
+    $matches = @()
+    foreach ($lea in $refs) {
+        $sourceVa = Resolve-Relative32TargetVa $Pe $lea 3
+        $original = $originals -contains $sourceVa
+        $sourceOff = Convert-PEImageVaToOffset $Pe $sourceVa
+        if ($null -eq $sourceOff) { continue }
+        try { $font = Read-AsciiCString $Pe.Bytes $sourceOff 241 } catch { continue }
+        $patched = Test-ByteSequenceAt $Pe.Bytes ($sourceOff+$font.Length+1) $Script:PatchMarker
+        if (-not $original -and -not $patched) { continue }
+        $local = $lea+7
+        $size = 0
+        if (Test-ByteSequenceAt $Pe.Bytes $local ([byte[]](0x48,0x8d,0x4d))) { $size = 4 }
+        elseif (Test-ByteSequenceAt $Pe.Bytes $local ([byte[]](0x48,0x8d,0x8d))) { $size = 7 }
+        elseif (Test-ByteSequenceAt $Pe.Bytes $local ([byte[]](0x48,0x8d,0x4c,0x24))) { $size = 5 }
+        elseif (Test-ByteSequenceAt $Pe.Bytes $local ([byte[]](0x48,0x8d,0x8c,0x24))) { $size = 8 }
+        if ($size -eq 0) { continue }
+        $call = $local+$size
+        if (($call+5) -gt $Pe.Bytes.Length -or $Pe.Bytes[$call] -ne 0xe8) { continue }
+        $assignOff = Convert-PEImageVaToOffset $Pe (Resolve-Relative32TargetVa $Pe $call 1)
+        if ($null -eq $assignOff) { continue }
+        $asciiOffsets = @()
+        if ($patched -and -not $original) {
+            if ((Test-ByteSequenceAt $Pe.Bytes $assignOff $asciiHead) -and @(AssignmentTargets $Pe $assignOff 0xe9).Count -gt 0) { $asciiOffsets = @($assignOff) }
+        } else {
+            $copyTargets = @(AssignmentTargets $Pe $assignOff 0xe8)
+            for ($i = [Math]::Max(0,$assignOff-256); $i -lt [Math]::Min($assignOff+256,$Pe.Bytes.Length-64); $i++) {
+                if (-not (Test-ByteSequenceAt $Pe.Bytes $i $asciiHead)) { continue }
+                $shared = @(AssignmentTargets $Pe $i 0xe9 | Where-Object { $copyTargets -contains $_ })
+                if ($shared.Count -gt 0) { $asciiOffsets += $i }
+            }
+        }
+        if ($asciiOffsets.Count -ne 1) { continue }
+        $matches += [pscustomobject]@{
+            Kind = $(if ($original) { 'original-simsun' } else { 'existing-adobe-no-simsun' })
+            LeaRdxOffset = $lea; AsciiAssignOffset = $asciiOffsets[0]; AssignCallOffset = $call
+            SourceVa = $sourceVa; SourceOffset = $sourceOff; GlobalVa = $sourceVa
+            FontName = $font; Score = 100
+        }
+    }
+    if ($matches.Count -ne 1) { throw "Expected one Premiere Chinese font assignment, found $($matches.Count); refusing an ambiguous patch." }
+    return $matches[0]
+}
+
+
+function New-MergedPremiereFontPatchPlan {
+    param([string]$Path, [string]$NewFont)
+    $fontBytes = ConvertTo-AsciiFontBytes $NewFont
+    $payload = New-PatchedFontPayload $fontBytes
+    $pe = Read-PortableExecutableImage $Path
+    $candidate = Find-MergedPremiereThemeCandidate $pe
+    if ($candidate.Kind -eq 'existing-adobe-no-simsun' -and $candidate.FontName -eq $NewFont) {
+        return [pscustomobject]@{ Changed = $false; BackupRequired = $false; Bytes = $pe.Bytes; Lines = @((Get-Text 'AlreadyPatched')) }
+    }
+    $cave = Find-SectionCave $pe $payload.Length $candidate
+    Write-ByteSequence $pe.Bytes $cave.Offset $payload
+    # Write only the chosen payload, preserving unrelated section padding.
+    if ($cave.ExtendsVirtualSize) { Set-PESectionVirtualSize $pe $cave.Section (($cave.Offset-$cave.Section.RawPtr)+$payload.Length) }
+    Set-LeaRdxTargetVa $pe $candidate.LeaRdxOffset $cave.Va
+    $call = $candidate.AssignCallOffset
+    $asciiVa = Convert-PEImageOffsetToVa $pe $candidate.AsciiAssignOffset
+    $callVa = Convert-PEImageOffsetToVa $pe $call
+    Write-I32 $pe.Bytes ($call+1) ([int]($asciiVa-($callVa+5)))
+    $verified = Find-MergedPremiereThemeCandidate $pe
+    if ($verified.Kind -ne 'existing-adobe-no-simsun' -or $verified.FontName -ne $NewFont) { throw 'Merged Premiere Theme patch verification failed' }
+    return [pscustomobject]@{
+        Changed = $true; BackupRequired = $candidate.Kind -ne 'existing-adobe-no-simsun'; Bytes = $pe.Bytes
+        Lines = @('Patch plan: merged Premiere Chinese Theme branch',
+            (Get-Text -Key 'PreviousSource' -Values @($candidate.FontName,$candidate.Kind)),
+            (Get-Text -Key 'PatchNewFont' -Values @($NewFont)),
+            ('  Chinese branch LEA file offset: 0x{0:x}' -f $candidate.LeaRdxOffset),
+            (Get-Text -Key 'StringCave' -Values @($cave.Description,$cave.Offset,$cave.Va)))
+    }
+}
+
+function Find-UIFrameworkStringCandidate {
+    param($Pe)
+    Initialize-PEByteSearch
+    $object = New-Object byte[] 32
+    [Array]::Copy([Text.Encoding]::ASCII.GetBytes('SimSun'), $object, 6)
+    $object[16] = 6; $object[24] = 15
+    $globals = @([AdobeNoSimSun.ByteSearch]::Find($Pe.Bytes,$object) | ForEach-Object { Convert-PEImageOffsetToVa $Pe $_ })
+    if ($globals.Count -eq 0) { return $null }
+    $refs = @()
+    foreach ($section in (Get-ExecutablePESections $Pe)) {
+        $refs += [AdobeNoSimSun.ByteSearch]::References($Pe.Bytes,$section.RawPtr,($section.RawPtr+$section.RawSize),([long]$Pe.ImageBase+$section.VirtualAddress),[long[]]$globals,[long[]]$globals)
+    }
+    $matches = @()
+    foreach ($lea in $refs) {
+        $local = $lea+7
+        $size = 0
+        if (Test-ByteSequenceAt $Pe.Bytes $local ([byte[]](0x48,0x8d,0x4d))) { $size = 4 }
+        elseif (Test-ByteSequenceAt $Pe.Bytes $local ([byte[]](0x48,0x8d,0x8d))) { $size = 7 }
+        elseif (Test-ByteSequenceAt $Pe.Bytes $local ([byte[]](0x48,0x8d,0x4c,0x24))) { $size = 5 }
+        elseif (Test-ByteSequenceAt $Pe.Bytes $local ([byte[]](0x48,0x8d,0x8c,0x24))) { $size = 8 }
+        $call = $local+$size
+        if ($size -eq 0 -or ($call+5) -gt $Pe.Bytes.Length -or $Pe.Bytes[$call] -ne 0xe8) { continue }
+        $copyVa = Resolve-Relative32TargetVa $Pe $call 1
+        $section = Get-PESectionForVa $Pe $copyVa
+        if ($null -eq $section -or -not (Test-PESectionExecutable $section)) { continue }
+        $sourceVa = Resolve-Relative32TargetVa $Pe $lea 3
+        $sourceOff = Convert-PEImageVaToOffset $Pe $sourceVa
+        $kind = 'original-simsun'
+        if ($section.Name -eq '.asfont') {
+            $stub = Convert-PEImageVaToOffset $Pe $copyVa
+            if ($null -eq $stub -or
+                -not (Test-ByteSequenceAt $Pe.Bytes $stub ([byte[]](0x48,0x8d,0x15))) -or
+                -not (Test-ByteSequenceAt $Pe.Bytes ($stub+7) ([byte[]](0x48,0x89,0x15))) -or
+                -not (Test-ByteSequenceAt $Pe.Bytes ($stub+14) ([byte[]](0x48,0x8d,0x15))) -or $Pe.Bytes[$stub+21] -ne 0xe9) {
+                throw 'Unrecognized font adapter in .asfont'
+            }
+            $sourceVa = Resolve-Relative32TargetVa $Pe $stub 3
+            $sourceOff = Convert-PEImageVaToOffset $Pe $sourceVa
+            if ($sourceOff -ne $section.RawPtr) { throw 'Invalid font adapter source' }
+            $font = Read-AsciiCString $Pe.Bytes $sourceOff 241
+            if (-not (Test-ByteSequenceAt $Pe.Bytes ($sourceOff+$font.Length+1) $Script:PatchMarker)) { throw 'Missing font adapter marker' }
+            $copyVa = Resolve-Relative32TargetVa $Pe ($stub+21) 1
+            $kind = 'existing-adobe-no-simsun'
+        }
+        $matches += [pscustomobject]@{
+            Kind = $kind; LeaRdxOffset = $lea; AssignCallOffset = $call; CopyAssignVa = $copyVa
+            SourceVa = $sourceVa; SourceOffset = $sourceOff; FontName = (Read-AsciiCString $Pe.Bytes $sourceOff 241)
+        }
+    }
+    if ($matches.Count -gt 1) { throw 'Multiple Chinese string assignments found; refusing an ambiguous patch' }
+    if ($matches.Count -eq 0) { return $null }
+    return $matches[0]
+}
+
+function New-UIFrameworkStringPatchPlan {
+    param([string]$Path, [string]$NewFont)
+    $fontBytes = ConvertTo-AsciiFontBytes $NewFont
+    $payload = New-PatchedFontPayload $fontBytes
+    $pe = Read-PortableExecutableImage $Path
+    $candidate = Find-UIFrameworkStringCandidate $pe
+    if ($null -eq $candidate) { return New-PEFontPatchPlan -Path $Path -NewFont $NewFont }
+    if ($candidate.Kind -eq 'existing-adobe-no-simsun' -and $candidate.FontName -eq $NewFont) {
+        return [pscustomobject]@{ Changed = $false; BackupRequired = $false; Bytes = $pe.Bytes; Lines = @((Get-Text 'AlreadyPatched')) }
+    }
+    $sections = @($pe.Sections | Where-Object { $_.Name -eq '.asfont' })
+    $section = $null
+    if ($sections.Count -gt 0) { $section = $sections[0] }
+    $coff = [int](Read-U32 $pe.Bytes 0x3c)+4
+    $optional = $coff+20
+    if ($null -eq $section) {
+        $count = Read-U16 $pe.Bytes ($coff+2)
+        $header = $optional+(Read-U16 $pe.Bytes ($coff+16))+$count*40
+        $firstRaw = ($pe.Sections | Where-Object { $_.RawSize -gt 0 } | Measure-Object RawPtr -Minimum).Minimum
+        if (($header+40) -gt $firstRaw) { throw 'No room for a font section header' }
+        $fileAlign = Read-U32 $pe.Bytes ($optional+36)
+        $rawPtr = [int](Align-Up $pe.Bytes.Length $fileAlign)
+        $rva = 0
+        foreach ($s in $pe.Sections) { $rva = [Math]::Max($rva,$s.VirtualAddress+[Math]::Max($s.VirtualSize,$s.RawSize)) }
+        $rva = [int](Align-Up $rva $pe.SectionAlignment)
+        $rawSize = [int](Align-Up 512 $fileAlign)
+        $bytes = New-Object byte[] ($rawPtr+$rawSize)
+        [Array]::Copy($pe.Bytes,$bytes,$pe.Bytes.Length)
+        $pe.Bytes = $bytes
+        [Array]::Clear($pe.Bytes,$header,40)
+        Write-ByteSequence $pe.Bytes $header ([Text.Encoding]::ASCII.GetBytes('.asfont'))
+        Write-U32 $pe.Bytes ($header+8) 512
+        Write-U32 $pe.Bytes ($header+12) $rva
+        Write-U32 $pe.Bytes ($header+16) $rawSize
+        Write-U32 $pe.Bytes ($header+20) $rawPtr
+        Write-U32 $pe.Bytes ($header+36) ([uint32]3758096416)
+        Write-ByteSequence $pe.Bytes ($coff+2) ([BitConverter]::GetBytes([uint16]($count+1)))
+        $section = [pscustomobject]@{ Name = '.asfont'; VirtualSize = 512; VirtualAddress = $rva; RawSize = $rawSize; RawPtr = $rawPtr; Characteristics = [uint32]3758096416; HeaderOffset = $header }
+        $pe.Sections.Add($section) | Out-Null
+        Write-U32 $pe.Bytes ($optional+4) ((Read-U32 $pe.Bytes ($optional+4))+$rawSize)
+        Write-U32 $pe.Bytes ($optional+60) ([Math]::Max((Read-U32 $pe.Bytes ($optional+60)),(Align-Up ($header+40) $fileAlign)))
+        Update-PEImageSize $pe
+    } elseif ($candidate.Kind -ne 'existing-adobe-no-simsun') { throw 'An unrelated .asfont section already exists' }
+    if ((Read-U16 $pe.Bytes $coff) -ne 0x8664 -or (Read-U16 $pe.Bytes $optional) -ne 0x20b -or $section.RawSize -lt 512 -or $section.VirtualSize -lt 512) {
+        throw 'The font adapter requires an x64 PE section with 512 mapped bytes'
+    }
+    $base = $section.RawPtr
+    $fontVa = Convert-PEImageOffsetToVa $pe $base
+    $objectVa = Convert-PEImageOffsetToVa $pe ($base+448)
+    $stubVa = Convert-PEImageOffsetToVa $pe ($base+480)
+    [Array]::Clear($pe.Bytes,$base,512)
+    Write-ByteSequence $pe.Bytes $base $payload
+    Write-ByteSequence $pe.Bytes ($base+464) ([BitConverter]::GetBytes([int64]$fontBytes.Length))
+    Write-ByteSequence $pe.Bytes ($base+472) ([BitConverter]::GetBytes([int64]([Math]::Max(16,$fontBytes.Length))))
+    $stub = $base+480
+    Write-ByteSequence $pe.Bytes $stub ([byte[]](0x48,0x8d,0x15,0,0,0,0,0x48,0x89,0x15,0,0,0,0,0x48,0x8d,0x15,0,0,0,0,0xe9,0,0,0,0))
+    Write-I32 $pe.Bytes ($stub+3) ([int]($fontVa-($stubVa+7)))
+    Write-I32 $pe.Bytes ($stub+10) ([int]($objectVa-($stubVa+14)))
+    Write-I32 $pe.Bytes ($stub+17) ([int]($objectVa-($stubVa+21)))
+    Write-I32 $pe.Bytes ($stub+22) ([int]($candidate.CopyAssignVa-($stubVa+26)))
+    $callVa = Convert-PEImageOffsetToVa $pe $candidate.AssignCallOffset
+    Write-I32 $pe.Bytes ($candidate.AssignCallOffset+1) ([int]($stubVa-($callVa+5)))
+    $verified = Find-UIFrameworkStringCandidate $pe
+    if ($null -eq $verified -or $verified.Kind -ne 'existing-adobe-no-simsun' -or $verified.FontName -ne $NewFont) { throw 'UIFramework Chinese string patch verification failed' }
+    return [pscustomobject]@{
+        Changed = $true; BackupRequired = $candidate.Kind -ne 'existing-adobe-no-simsun'; Bytes = $pe.Bytes
+        Lines = @('Patch plan: UIFramework Chinese string assignment',
+            (Get-Text -Key 'PreviousSource' -Values @($candidate.FontName,$candidate.Kind)),
+            (Get-Text -Key 'PatchNewFont' -Values @($NewFont)),
+            ('  Chinese CALL file offset: 0x{0:x}' -f $candidate.AssignCallOffset),
+            ('  font section: .asfont, file offset 0x{0:x}' -f $base))
+    }
+}
+
 function New-PEFontPatchPlan {
     param([string]$Path, [string]$NewFont, [switch]$PlanOnly)
 
@@ -1368,6 +1634,10 @@ function Get-ProductTargetPathCandidates {
     }
     if (Test-Path -LiteralPath $expanded -PathType Leaf) {
         $leaf = Split-Path -Leaf $expanded
+        if ($Spec.Key -eq 'Premiere' -and $leaf -ieq $Script:PremiereExeName -and
+            -not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $expanded) $Script:TargetDllName))) {
+            return @((Resolve-Path -LiteralPath $expanded).Path)
+        }
         if ($leaf -ieq $Spec.TargetName) {
             return @((Resolve-Path -LiteralPath $expanded).Path)
         }
@@ -1621,6 +1891,13 @@ function New-PatchStatus {
 function Get-GenericPEPatchStatus {
     param([psobject]$Target)
     $pe = Read-PortableExecutableImage $Target.TargetPath
+    if ((Split-Path -Leaf $Target.TargetPath) -ieq $Script:TargetDllName) {
+        $candidate = Find-UIFrameworkStringCandidate $pe
+        if ($null -ne $candidate) {
+            $state = if ($candidate.Kind -eq 'existing-adobe-no-simsun') { 'patched' } else { 'not-patched' }
+            return New-PatchStatus -Target $Target -State $state -FontName $candidate.FontName -Detail ('0x{0:x}' -f $candidate.AssignCallOffset)
+        }
+    }
     $existingCandidates = @(Find-ExistingPatchInitializerCandidates $pe)
     if ($existingCandidates.Count -gt 0) {
         $candidate = Select-HighestScoreItem $existingCandidates
@@ -1676,6 +1953,11 @@ function Get-PatchStatusForTarget {
     param([psobject]$Target)
     try {
         $targetLeaf = Split-Path -Leaf $Target.TargetPath
+        if ($targetLeaf -ieq $Script:PremiereExeName) {
+            $candidate = Find-MergedPremiereThemeCandidate (Read-PortableExecutableImage $Target.TargetPath)
+            $state = if ($candidate.Kind -eq 'existing-adobe-no-simsun') { 'patched' } else { 'not-patched' }
+            return New-PatchStatus -Target $Target -State $state -FontName $candidate.FontName -Detail ('0x{0:x}' -f $candidate.LeaRdxOffset)
+        }
         if ($targetLeaf -ieq $Script:IllustratorDvaaiName) {
             return Get-IllustratorDvaaiPatchStatus -Target $Target
         }
@@ -2001,6 +2283,12 @@ function New-PatchPlanForTarget {
         [switch]$DryRun
     )
     $targetLeaf = Split-Path -Leaf $TargetPath
+    if ($targetLeaf -ieq $Script:TargetDllName) {
+        return New-UIFrameworkStringPatchPlan -Path $TargetPath -NewFont $FontName
+    }
+    if ($targetLeaf -ieq $Script:PremiereExeName) {
+        return New-MergedPremiereFontPatchPlan -Path $TargetPath -NewFont $FontName
+    }
     if ($targetLeaf -ieq $Script:IllustratorDvaaiName) {
         return New-IllustratorDvaaiFontPatchPlan -Path $TargetPath -NewFont $FontName -PlanOnly:$DryRun
     }

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Patch Adobe Premiere Pro / Adobe Media Encoder UIFramework.dll,
+Patch Adobe Premiere Pro UIFramework.dll or merged executable, Adobe Media Encoder UIFramework.dll,
 Adobe After Effects dvaui.dll, and Adobe Illustrator dvaai.dll so
 native Chinese UI fonts are not initialized as SimSun.
 
 The patch is semantic rather than address-only:
-  * find the static initializer that does AsciiToUTF16(global, "SimSun", 6)
-  * write the requested ASCII font family into a safe PE section cave
-  * redirect the initializer's source string and length to the new font
+  * find the Chinese SimSun initializer or string assignment
+  * store the requested ASCII font family in a PE cave or dedicated section
+  * redirect only the Chinese font source or assignment
 
 Run from an elevated shell when patching under Program Files.
 """
@@ -32,10 +32,12 @@ from typing import Iterable, Optional
 
 DEFAULT_FONT = "Microsoft YaHei UI"
 TARGET_DLL = "UIFramework.dll"
+PREMIERE_EXE = "Adobe Premiere Pro.exe"
 AFTER_EFFECTS_DVAUI = "dvaui.dll"
 ILLUSTRATOR_EXE = "Illustrator.exe"
 ILLUSTRATOR_DVAAI = "dvaai.dll"
 PE_TARGET_NAMES = {
+    PREMIERE_EXE.lower(),
     TARGET_DLL.lower(),
     AFTER_EFFECTS_DVAUI.lower(),
     ILLUSTRATOR_EXE.lower(),
@@ -52,6 +54,7 @@ ILLUSTRATOR_DVAAI_RELPATHS = (
     r"dvaai.dll",
 )
 PATCH_MARKER = b"adobe-no-simsun\0"
+FONT_SECTION_NAME = ".asfont"
 
 LEA_RDX_REL32 = b"\x48\x8D\x15"
 LEA_RCX_REL32 = b"\x48\x8D\x0D"
@@ -84,7 +87,7 @@ PRODUCTS: dict[str, ProductSpec] = {
         folder_globs=("Adobe Premiere Pro*",),
         exe_names=("Adobe Premiere Pro.exe",),
         target_name=TARGET_DLL,
-        target_relpaths=(TARGET_DLL,),
+        target_relpaths=(TARGET_DLL, PREMIERE_EXE),
     ),
     "media-encoder": ProductSpec(
         key="media-encoder",
@@ -180,6 +183,9 @@ class InitCandidate:
     global_va: int
     font_name: str
     score: int
+    ascii_assign_off: Optional[int] = None
+    assign_call_off: Optional[int] = None
+    copy_assign_va: Optional[int] = None
 
     @property
     def marker_offset(self) -> int:
@@ -910,6 +916,213 @@ def patch_image(data: bytes, font: str, candidate_index: Optional[int] = None) -
     )
 
 
+def string_assignment_call(pea: PEImage, lea: int) -> Optional[int]:
+    local = lea + 7
+    local_sizes = {b"\x48\x8d\x4d": 4, b"\x48\x8d\x8d": 7,
+                   b"\x48\x8d\x4c\x24": 5, b"\x48\x8d\x8c\x24": 8}
+    size = next((size for op, size in local_sizes.items() if pea.data[local:local+len(op)] == op), None)
+    if size is None:
+        return None
+    call = local + size
+    return call if call + 5 <= len(pea.data) and pea.data[call] == 0xe8 else None
+
+
+def find_premiere_theme_candidate(pea: PEImage) -> InitCandidate:
+    """Find only the SimSun assignment; locale neighbors and layout may vary."""
+    simsun_object = b"SimSun".ljust(16, b"\0") + struct.pack("<QQ", 6, 15)
+    originals = {pea.offset_to_va(off) for off in pea.find_all(simsun_object)}
+    markers = [pea.offset_to_va(off) for off in pea.find_all(PATCH_MARKER)]
+    markers = [va for va in markers if va is not None]
+    ascii_head = bytes.fromhex("45 33 c0 48 8b c2")
+
+    def branch_targets(off: int, opcode: int) -> set[int]:
+        targets = set()
+        for pos in range(off, min(off + 64, len(pea.data) - 4)):
+            if pea.data[pos] == opcode:
+                va = pea.rel32_target(pos, 1)
+                section = pea.section_for_va(va)
+                if section is not None and section.executable:
+                    targets.add(va)
+        return targets
+
+    matches: list[InitCandidate] = []
+    for lea in pea.lea_rdx_refs():
+        source_va = pea.rel32_target(lea, 3)
+        original = source_va in originals
+        if not original and not any(1 < marker - source_va <= 241 for marker in markers):
+            continue
+        source_off = pea.va_to_offset(source_va)
+        if source_off is None:
+            continue
+        try:
+            font_bytes = pea.read_c_string(source_off, 241)
+            font = font_bytes.decode("ascii")
+        except (PatchError, UnicodeDecodeError):
+            continue
+        patched = (pea.data[source_off+len(font_bytes)+1:source_off+len(font_bytes)+1+len(PATCH_MARKER)] == PATCH_MARKER)
+        if not original and not patched:
+            continue
+        # Accept RBP/RSP locals with either 8-bit or 32-bit displacement.
+        call = string_assignment_call(pea, lea)
+        if call is None:
+            continue
+        assign_off = pea.va_to_offset(pea.rel32_target(call, 1))
+        if assign_off is None:
+            continue
+        if patched and not original:
+            ascii_offsets = [assign_off] if pea.data[assign_off:assign_off+6] == ascii_head and branch_targets(assign_off, 0xe9) else []
+        else:
+            # The overload must forward to the same assignment routine. Do not
+            # depend on its full prologue, padding, or a fixed +0x30 location.
+            copy_targets = branch_targets(assign_off, 0xe8)
+            ascii_offsets = []
+            for pos in range(max(0, assign_off-256), min(assign_off+256, len(pea.data)-64)):
+                if pea.data[pos:pos+6] == ascii_head and copy_targets & branch_targets(pos, 0xe9):
+                    ascii_offsets.append(pos)
+        if len(ascii_offsets) != 1:
+            continue
+        matches.append(InitCandidate(
+            kind="original-simsun" if original else "existing-adobe-no-simsun",
+            lea_rdx_off=lea, mov_r8_off=-1, ascii_assign_off=ascii_offsets[0],
+            assign_call_off=call, lea_rcx_off=lea+7, source_va=source_va,
+            source_off=source_off, global_va=source_va, font_name=font, score=100,
+        ))
+    if len(matches) != 1:
+        raise PatchError(f"Expected one Premiere Chinese font assignment, found {len(matches)}; refusing an ambiguous patch.")
+    return matches[0]
+
+
+def patch_premiere_exe(data: bytes, font: str) -> PatchResult:
+    payload = FontPatchPayload.from_font(font)
+    pea = PEImage(data)
+    candidate = find_premiere_theme_candidate(pea)
+    if candidate.reusable and candidate.font_name == payload.font:
+        return PatchResult(False, False, pea.data, ["Already patched.", f"Current font: {payload.font}"])
+    cave = find_cave(pea, len(payload.payload), preferred_existing=candidate)
+    pea.data[cave.offset:cave.offset+len(payload.payload)] = payload.payload
+    if cave.extends_virtual_size:
+        pea.write_section_virtual_size(cave.section, cave.offset-cave.section.raw_ptr+len(payload.payload))
+    pea.write_lea_rdx_target(candidate.lea_rdx_off, cave.va)
+    call = candidate.assign_call_off
+    call_va = pea.offset_to_va(call)
+    ascii_va = pea.offset_to_va(candidate.ascii_assign_off)
+    pea.put_i32(call+1, ascii_va - (call_va+5))
+    verified = find_premiere_theme_candidate(pea)
+    if not verified.reusable or verified.font_name != payload.font:
+        raise PatchError("Merged Premiere Theme patch verification failed")
+    return PatchResult(True, not candidate.reusable, pea.data, [
+        "Patch plan: merged Premiere Chinese Theme branch",
+        f"  previous source: {candidate.font_name!r}", f"  new font: {payload.font!r}",
+        f"  Chinese branch LEA file offset: 0x{candidate.lea_rdx_off:x}",
+        f"  string cave: {cave.description}, file offset 0x{cave.offset:x}",
+    ])
+
+
+def find_ui_framework_string_candidate(pea: PEImage) -> Optional[InitCandidate]:
+    """The newer AME DLL copies a SimSun std::string instead of initializing it."""
+    object_bytes = b"SimSun".ljust(16, b"\0") + struct.pack("<QQ", 6, 15)
+    originals = {pea.offset_to_va(off) for off in pea.find_all(object_bytes)}
+    matches = []
+    for lea in pea.lea_rdx_refs():
+        global_va = pea.rel32_target(lea, 3)
+        if global_va not in originals:
+            continue
+        call = string_assignment_call(pea, lea)
+        if call is None:
+            continue
+        copy_va = pea.rel32_target(call, 1)
+        section = pea.section_for_va(copy_va)
+        if section is None or not section.executable:
+            continue
+        source_va = global_va
+        source_off = pea.va_to_offset(source_va)
+        kind = "original-simsun"
+        if section.name == FONT_SECTION_NAME:
+            stub = pea.va_to_offset(copy_va)
+            if (stub is None or pea.data[stub:stub+3] != LEA_RDX_REL32
+                    or pea.data[stub+7:stub+10] != b"\x48\x89\x15"
+                    or pea.data[stub+14:stub+17] != LEA_RDX_REL32
+                    or pea.data[stub+21] != 0xe9):
+                raise PatchError("Unrecognized font adapter in .asfont")
+            source_va = pea.rel32_target(stub, 3)
+            source_off = pea.va_to_offset(source_va)
+            if source_off != section.raw_ptr:
+                raise PatchError("Invalid font adapter source")
+            font_bytes = pea.read_c_string(source_off, 241)
+            if pea.data[source_off+len(font_bytes)+1:source_off+len(font_bytes)+1+len(PATCH_MARKER)] != PATCH_MARKER:
+                raise PatchError("Missing font adapter marker")
+            copy_va = pea.rel32_target(stub+21, 1)
+            kind = "existing-adobe-no-simsun"
+        matches.append(InitCandidate(
+            kind=kind, lea_rdx_off=lea, mov_r8_off=-1, lea_rcx_off=lea+7,
+            assign_call_off=call, copy_assign_va=copy_va,
+            source_va=source_va, source_off=source_off, global_va=global_va,
+            font_name=pea.read_c_string(source_off, 241).decode("ascii"), score=100,
+        ))
+    if len(matches) > 1:
+        raise PatchError("Multiple Chinese string assignments found; refusing an ambiguous patch")
+    return matches[0] if matches else None
+
+
+def patch_ui_framework(data: bytes, font: str) -> PatchResult:
+    payload = FontPatchPayload.from_font(font)
+    pea = PEImage(data)
+    candidate = find_ui_framework_string_candidate(pea)
+    if candidate is None:
+        return patch_image(data, font)
+    if candidate.reusable and candidate.font_name == payload.font:
+        return PatchResult(False, False, pea.data, ["Already patched.", f"Current font: {payload.font}"])
+    section = next((s for s in pea.sections if s.name == FONT_SECTION_NAME), None)
+    if section is None:
+        # A dedicated section keeps the font object writable without using live
+        # zero-initialized globals as padding. Its leaf adapter makes a tail call,
+        # so it needs neither a stack frame nor new unwind/relocation records.
+        header = pea.sections_offset + pea.section_count * 40
+        first_raw = min(s.raw_ptr for s in pea.sections if s.raw_size)
+        if header + 40 > first_raw:
+            raise PatchError("No room for a font section header")
+        raw_ptr = pea.align_up(len(pea.data), pea.file_alignment)
+        rva = pea.align_up(max(s.virtual_address+max(s.virtual_size, s.raw_size) for s in pea.sections), pea.section_alignment)
+        raw_size = pea.align_up(512, pea.file_alignment)
+        section = Section(FONT_SECTION_NAME, 512, rva, raw_size, raw_ptr, 0xe0000020, header)
+        pea.data.extend(b"\0" * (raw_ptr+raw_size-len(pea.data)))
+        pea.data[header:header+40] = struct.pack("<8sIIIIIIHHI", FONT_SECTION_NAME.encode(), 512, rva, raw_size, raw_ptr, 0, 0, 0, 0, section.characteristics)
+        pea.section_count += 1
+        struct.pack_into("<H", pea.data, pea.coff_offset+2, pea.section_count)
+        pea.sections.append(section)
+        pea.put_u32(pea.optional_offset+4, pea.u32(pea.optional_offset+4)+raw_size)
+        pea.put_u32(pea.optional_offset+60, max(pea.u32(pea.optional_offset+60), pea.align_up(header+40, pea.file_alignment)))
+        pea.refresh_size_of_image()
+    elif not candidate.reusable:
+        raise PatchError("An unrelated .asfont section already exists")
+    if not (pea.is_pe64 and pea.machine == 0x8664 and section.raw_size >= 512 and section.virtual_size >= 512):
+        raise PatchError("The font adapter requires an x64 PE section with 512 mapped bytes")
+    base = section.raw_ptr
+    font_va = pea.offset_to_va(base)
+    object_va = pea.offset_to_va(base+448)
+    stub_va = pea.offset_to_va(base+480)
+    pea.data[base:base+512] = b"\0" * 512
+    pea.data[base:base+len(payload.payload)] = payload.payload
+    struct.pack_into("<QQQQ", pea.data, base+448, 0, 0, len(payload.font_bytes), max(16, len(payload.font_bytes)))
+    stub = base+480
+    pea.data[stub:stub+26] = LEA_RDX_REL32 + b"\0"*4 + b"\x48\x89\x15" + b"\0"*4 + LEA_RDX_REL32 + b"\0"*4 + b"\xe9" + b"\0"*4
+    pea.put_i32(stub+3, font_va-(stub_va+7))
+    pea.put_i32(stub+10, object_va-(stub_va+14))
+    pea.put_i32(stub+17, object_va-(stub_va+21))
+    pea.put_i32(stub+22, candidate.copy_assign_va-(stub_va+26))
+    call_va = pea.offset_to_va(candidate.assign_call_off)
+    pea.put_i32(candidate.assign_call_off+1, stub_va-(call_va+5))
+    verified = find_ui_framework_string_candidate(pea)
+    if verified is None or not verified.reusable or verified.font_name != payload.font:
+        raise PatchError("UIFramework Chinese string patch verification failed")
+    return PatchResult(True, not candidate.reusable, pea.data, [
+        "Patch plan: UIFramework Chinese string assignment",
+        f"  previous source: {candidate.font_name!r}", f"  new font: {payload.font!r}",
+        f"  Chinese CALL file offset: 0x{candidate.assign_call_off:x}",
+        f"  font section: {section.name}, file offset 0x{base:x}",
+    ])
+
+
 def patch_illustrator_dvaai(data: bytes, font: str) -> PatchResult:
     payload = FontPatchPayload.from_font(font)
     pea = PEImage(data)
@@ -1127,6 +1340,8 @@ def registry_install_locations(product_keys: Iterable[str]) -> list[Path]:
 def product_target_candidates(base: Path, spec: ProductSpec) -> list[Path]:
     candidates: list[Path] = []
     if base.is_file():
+        if spec.key == "premiere" and base.name.lower() == PREMIERE_EXE.lower() and not (base.parent / TARGET_DLL).exists():
+            return [base]
         if base.name.lower() == spec.target_name.lower():
             return [base]
         if base.name.lower() in {name.lower() for name in spec.exe_names}:
@@ -1320,6 +1535,15 @@ class AdobeNoSimSunApp:
         font: str,
     ) -> PatchResult:
         target_name = target.name.lower()
+        if target_name == TARGET_DLL.lower():
+            if self.args.candidate_index is None:
+                return patch_ui_framework(original, font)
+            # Keep explicit legacy initializer selection available.
+            return patch_image(original, font, candidate_index=self.args.candidate_index)
+        if target_name == PREMIERE_EXE.lower():
+            if self.args.candidate_index is not None:
+                raise PatchError("--candidate-index does not apply to merged Premiere targets")
+            return patch_premiere_exe(original, font)
         if target_name == ILLUSTRATOR_DVAAI.lower():
             if self.args.candidate_index is not None:
                 raise PatchError("--candidate-index does not apply to Illustrator dvaai.dll targets")
@@ -1378,7 +1602,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="all",
         help="Product(s) to auto-detect when no explicit path is provided. Default: all",
     )
-    parser.add_argument("--dll", help="Direct path to UIFramework.dll, After Effects dvaui.dll, Illustrator dvaai.dll, or legacy Illustrator.exe")
+    parser.add_argument("--dll", help="Direct path to UIFramework.dll, merged Adobe Premiere Pro.exe, After Effects dvaui.dll, Illustrator dvaai.dll, or legacy Illustrator.exe")
     parser.add_argument("--dictionary", help="Deprecated: direct path to After Effects signed dictionary; only useful with --restore")
     parser.add_argument("--list", action="store_true", help="List detected supported install folders and exit")
     parser.add_argument("--dry-run", action="store_true", help="Analyze and print patch plan without writing")
